@@ -1,34 +1,50 @@
 import os
-from utils.logger_handler import logger
-from langchain_core.tools import tool
-from rag.rag_service import RagSummarizeService
-import random
-from utils.config_handler import agent_conf
-from utils.path_tool import get_abs_path
+import re
 import json
+import random
 from urllib.parse import urlencode
 from urllib.request import urlopen
 from urllib.error import URLError, HTTPError
-import re
 
-rag = RagSummarizeService()
-user_ids = ["1001", "1002", "1003", "1004", "1005", "1006", "1007", "1008", "1009", "1010",]
+from langchain_core.tools import tool
+from rag.rag_service import RagSummarizeService
+from utils.config_handler import agent_conf
+from utils.path_tool import get_abs_path
+from utils.logger_handler import logger
+
+# ==================== 全局单例 ====================
+_rag_service = None
+
+
+def _get_rag_service() -> RagSummarizeService:
+    """懒加载 RAG 服务单例"""
+    global _rag_service
+    if _rag_service is None:
+        _rag_service = RagSummarizeService()
+    return _rag_service
+
+
+# 模拟用户数据（用于报告生成场景演示）
+user_ids = ["1001", "1002", "1003", "1004", "1005",
+            "1006", "1007", "1008", "1009", "1010"]
 month_arr = ["2025-01", "2025-02", "2025-03", "2025-04", "2025-05", "2025-06",
-             "2025-07", "2025-08", "2025-09", "2025-10", "2025-11", "2025-12", ]
+             "2025-07", "2025-08", "2025-09", "2025-10", "2025-11", "2025-12"]
 external_data = {}
 
+# IPv4 正则校验
 _IPV4_RE = re.compile(
-    r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\."
-    r"(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\."
-    r"(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\."
-    r"(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$"
+    r"^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\."
+    r"(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$"
 )
 
+
 def _is_valid_ipv4(ip: str) -> bool:
+    """校验字符串是否为合法 IPv4 地址"""
     return bool(_IPV4_RE.match(ip or ""))
 
+
 def _get_public_ip() -> str:
-    # 可在agent.yml里覆盖
+    """通过外部服务获取本机公网 IP，可在 agent.yml 中配置备用源"""
     ip_sources = agent_conf.get("public_ip_sources", [
         "https://ipv4.icanhazip.com",
     ])
@@ -44,10 +60,14 @@ def _get_public_ip() -> str:
 
     return ""
 
+
+# 高德地图 API 配置
 GAODE_BASE_URL = agent_conf.get("gaode_base_url")
 GAODE_TIMEOUT = float(agent_conf.get("gaode_timeout"))
 
+
 def _gaode_get(path: str, params: dict) -> dict:
+    """高德地图 API GET 请求封装，自动附加 API Key"""
     gaode_key = (agent_conf.get("gaodekey") or "").strip()
     if not gaode_key:
         raise ValueError("agent.yml中未配置gaodekey")
@@ -69,6 +89,7 @@ def _gaode_get(path: str, params: dict) -> dict:
 
 
 def _resolve_city_to_adcode(city: str) -> tuple[str, str]:
+    """将城市名称解析为高德 adcode，返回 (解析后的城市名, adcode)"""
     geo = _gaode_get("/v3/geocode/geo", {"address": city})
     if geo.get("status") != "1" or not geo.get("geocodes"):
         raise RuntimeError(f"城市解析失败: {geo.get('info', 'unknown')}")
@@ -85,8 +106,11 @@ def _resolve_city_to_adcode(city: str) -> tuple[str, str]:
     return str(resolved_city), str(adcode)
 
 
+# ==================== LangChain 工具定义 ====================
+
 @tool(description="获取指定城市的天气，以消息字符串的形式返回")
 def get_weather(city: str) -> str:
+    """查询指定城市的实时天气"""
     if not city or not city.strip():
         return "未提供城市名称，无法查询天气"
 
@@ -120,6 +144,7 @@ def get_weather(city: str) -> str:
 
 @tool(description="获取用户所在城市的名称，以纯字符串形式返回")
 def get_user_location() -> str:
+    """基于公网 IP 获取用户当前城市"""
     try:
         public_ip = _get_public_ip()
         params = {"ip": public_ip} if public_ip else {}
@@ -159,34 +184,34 @@ def get_user_location() -> str:
         return "未知城市"
 
 
-
 @tool(description="从向量存储中检索参考资料")
 def rag_summarize(query: str) -> str:
-    return rag.rag_summarize(query)
+    """RAG 检索：从知识库中检索与 query 相关的参考资料并生成总结"""
+    return _get_rag_service().rag_summarize(query)
 
 
 @tool(description="获取用户的ID，以纯字符串形式返回")
 def get_user_id() -> str:
+    """随机返回一个模拟用户 ID"""
     return random.choice(user_ids)
 
 
 @tool(description="获取当前月份，以纯字符串形式返回")
 def get_current_month() -> str:
+    """随机返回一个模拟月份"""
     return random.choice(month_arr)
 
 
 def generate_external_data():
     """
+    从 CSV 外部数据文件加载用户月度使用记录，格式为：
     {
         "user_id": {
-            "month" : {"特征": xxx, "效率": xxx, ...}
-            "month" : {"特征": xxx, "效率": xxx, ...}
-            "month" : {"特征": xxx, "效率": xxx, ...}
+            "month": {"特征": xxx, "效率": xxx, ...},
             ...
         },
         ...
     }
-    :return:
     """
     if not external_data:
         external_data_path = get_abs_path(agent_conf["external_data_path"])
@@ -195,6 +220,7 @@ def generate_external_data():
             raise FileNotFoundError(f"外部数据文件{external_data_path}不存在")
 
         with open(external_data_path, "r", encoding="utf-8") as f:
+            # 跳过 CSV 表头
             for line in f.readlines()[1:]:
                 arr: list[str] = line.strip().split(",")
 
@@ -216,8 +242,9 @@ def generate_external_data():
                 }
 
 
-@tool(description="从外部系统中获取指定用户在指定月份的使用记录，以纯字符串形式返回， 如果未检索到返回空字符串")
+@tool(description="从外部系统中获取指定用户在指定月份的使用记录，以纯字符串形式返回，如果未检索到返回空字符串")
 def fetch_external_data(user_id: str, month: str) -> str:
+    """查询指定用户在指定月份的外部使用记录数据"""
     generate_external_data()
 
     try:
@@ -229,8 +256,8 @@ def fetch_external_data(user_id: str, month: str) -> str:
 
 @tool(description="无入参，无返回值，调用后触发中间件自动为报告生成的场景动态注入上下文信息，为后续提示词切换提供上下文信息")
 def fill_context_for_report():
+    """
+    触发报告生成场景上下文切换。
+    实际逻辑由 monitor_tool 中间件捕获此工具调用后，在 runtime.context 中设置 report=True。
+    """
     return "fill_context_for_report已调用"
-
-
-# if __name__ == '__main__':
-#     print(get_weather(get_user_location()))
